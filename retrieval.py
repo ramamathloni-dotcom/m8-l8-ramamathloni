@@ -44,9 +44,67 @@ def create_schema(client: weaviate.Client) -> None:
     "full doc" view but does not participate in BM25.
     """
     # TODO: if the class exists, delete it
+    try:
+        client.schema.delete_class(CLASS_NAME)
+    except Exception:
+        pass
+
     # TODO: build the class definition dict with the 6 properties above
+    class_def = {
+        "class": CLASS_NAME,
+        "description": "Stack Exchange technical Q&A posts for RAG",
+        "vectorizer": "none",
+        "vectorIndexConfig": {
+            "distance": "cosine"
+        },
+        "properties": [
+            {
+                "name": "doc_id",
+                "dataType": ["text"],
+                "indexSearchable": False,
+                "indexFilterable": True,
+                "tokenization": "field"
+            },
+            {
+                "name": "subset",
+                "dataType": ["text"],
+                "indexSearchable": False,
+                "indexFilterable": True,
+                "tokenization": "field"
+            },
+            {
+                "name": "title",
+                "dataType": ["text"],
+                "indexSearchable": True,
+                "indexFilterable": False,
+                "tokenization": "word"
+            },
+            {
+                "name": "question_text",
+                "dataType": ["text"],
+                "indexSearchable": True,
+                "indexFilterable": False,
+                "tokenization": "word"
+            },
+            {
+                "name": "answer_text",
+                "dataType": ["text"],
+                "indexSearchable": True,
+                "indexFilterable": False,
+                "tokenization": "word"
+            },
+            {
+                "name": "text",
+                "dataType": ["text"],
+                "indexSearchable": False,
+                "indexFilterable": False,
+                "tokenization": "word"
+            }
+        ]
+    }
+
     # TODO: client.schema.create_class(class_def)
-    raise NotImplementedError("create_schema is not yet implemented")
+    client.schema.create_class(class_def)
 
 
 def index_corpus(client: weaviate.Client, corpus_path: str, embedder) -> int:
@@ -64,10 +122,42 @@ def index_corpus(client: weaviate.Client, corpus_path: str, embedder) -> int:
     simply track count as you ingest).
     """
     # TODO: load the corpus from corpus_path (JSONL)
+    rows = []
+    texts = []
+    with open(corpus_path, "r", encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                row = json.loads(line)
+                rows.append(row)
+                texts.append(row["text"])
+
+    if not rows:
+        return 0
+
     # TODO: batch-embed the texts (model.encode(texts, batch_size=64) for speed)
+    vectors = embedder.encode(texts, batch_size=64)
+
     # TODO: ingest each row with vector + all 6 properties
+    count = 0
+    with client.batch(batch_size=100) as batch:
+        for row, vec in zip(rows, vectors):
+            properties = {
+                "doc_id": row["id"],
+                "subset": row["subset"],
+                "title": row["title"],
+                "question_text": row["question_text"],
+                "answer_text": row["answer_text"],
+                "text": row["text"]
+            }
+            batch.add_data_object(
+                data_object=properties,
+                class_name=CLASS_NAME,
+                vector=vec.tolist()
+            )
+            count += 1
+
     # TODO: flush the batch and return the count
-    raise NotImplementedError("index_corpus is not yet implemented")
+    return count
 
 
 def bm25_search(client: weaviate.Client, query: str, k: int) -> list[str]:
@@ -77,7 +167,18 @@ def bm25_search(client: weaviate.Client, query: str, k: int) -> list[str]:
         client.query.get("Post", ["doc_id"]).with_bm25(query=query).with_limit(k).do()
     """
     # TODO: run the BM25 query; extract doc_id values from response
-    raise NotImplementedError("bm25_search is not yet implemented")
+    result = (
+        client.query.get(CLASS_NAME, ["doc_id"])
+        .with_bm25(query=query)
+        .with_limit(k)
+        .do()
+    )
+    
+    try:
+        posts = result["data"]["Get"][CLASS_NAME]
+        return [post["doc_id"] for post in posts if post.get("doc_id")]
+    except (KeyError, TypeError):
+        return []
 
 
 def dense_search(client: weaviate.Client, query: str, k: int, embedder) -> list[str]:
@@ -87,8 +188,21 @@ def dense_search(client: weaviate.Client, query: str, k: int, embedder) -> list[
         client.query.get("Post", ["doc_id"]).with_near_vector({"vector": qv}).with_limit(k).do()
     """
     # TODO: embed the query (qv = embedder.encode(query).tolist())
+    qv = embedder.encode(query).tolist()
+    
     # TODO: run the near_vector query; extract doc_id values
-    raise NotImplementedError("dense_search is not yet implemented")
+    result = (
+        client.query.get(CLASS_NAME, ["doc_id"])
+        .with_near_vector({"vector": qv})
+        .with_limit(k)
+        .do()
+    )
+    
+    try:
+        posts = result["data"]["Get"][CLASS_NAME]
+        return [post["doc_id"] for post in posts if post.get("doc_id")]
+    except (KeyError, TypeError):
+        return []
 
 
 def hybrid_search(client: weaviate.Client, query: str, k: int, embedder, alpha: float = 0.5) -> list[str]:
@@ -98,7 +212,20 @@ def hybrid_search(client: weaviate.Client, query: str, k: int, embedder, alpha: 
         client.query.get("Post", ["doc_id"]).with_hybrid(query=query, vector=qv, alpha=alpha).with_limit(k).do()
     """
     # TODO: embed the query, run hybrid, extract doc_id values
-    raise NotImplementedError("hybrid_search is not yet implemented")
+    qv = embedder.encode(query).tolist()
+    
+    result = (
+        client.query.get(CLASS_NAME, ["doc_id"])
+        .with_hybrid(query=query, vector=qv, alpha=alpha)
+        .with_limit(k)
+        .do()
+    )
+    
+    try:
+        posts = result["data"]["Get"][CLASS_NAME]
+        return [post["doc_id"] for post in posts if post.get("doc_id")]
+    except (KeyError, TypeError):
+        return []
 
 
 def evaluate_retriever(eval_path: str, search_fn: Callable, k_values=(5, 10)) -> dict:
@@ -121,6 +248,62 @@ def evaluate_retriever(eval_path: str, search_fn: Callable, k_values=(5, 10)) ->
         }
     """
     # TODO: load eval_path (JSONL); iterate rows
+    eval_rows = []
+    with open(eval_path, "r", encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                eval_rows.append(json.loads(line))
+
+    if not eval_rows:
+        return {}
+
+    max_k = max(k_values)
+    total_metrics = {"recall@5": 0, "recall@10": 0, "mrr": 0}
+    by_type = {}
+
     # TODO: for each row, call search_fn(query, k=max(k_values)); compute hit@5/hit@10/MRR
+    for row in eval_rows:
+        query = row["query"]
+        gold_id = row["gold_doc_id"]
+        q_type = row["query_type"]
+
+        if q_type not in by_type:
+            by_type[q_type] = {"recall@5": 0, "recall@10": 0, "mrr": 0, "count": 0}
+        by_type[q_type]["count"] += 1
+
+        results = search_fn(query, max_k)
+
+        hit_5 = 1 if gold_id in results[:5] else 0
+        hit_10 = 1 if gold_id in results[:10] else 0
+
+        mrr_contrib = 0
+        if gold_id in results[:10]:
+            rank = results[:10].index(gold_id) + 1
+            mrr_contrib = 1.0 / rank
+
+        total_metrics["recall@5"] += hit_5
+        total_metrics["recall@10"] += hit_10
+        total_metrics["mrr"] += mrr_contrib
+
+        by_type[q_type]["recall@5"] += hit_5
+        by_type[q_type]["recall@10"] += hit_10
+        by_type[q_type]["mrr"] += mrr_contrib
+
     # TODO: aggregate across all rows; also split by query_type into by_type
-    raise NotImplementedError("evaluate_retriever is not yet implemented")
+    total_queries = len(eval_rows)
+    output = {
+        "recall@5": round(total_metrics["recall@5"] / total_queries, 4),
+        "recall@10": round(total_metrics["recall@10"] / total_queries, 4),
+        "mrr": round(total_metrics["mrr"] / total_queries, 4),
+        "by_type": {}
+    }
+
+    for q_type, metrics in by_type.items():
+        count = metrics["count"]
+        output["by_type"][q_type] = {
+            "recall@5": round(metrics["recall@5"] / count, 4),
+            "recall@10": round(metrics["recall@10"] / count, 4),
+            "mrr": round(metrics["mrr"] / count, 4)
+        }
+
+    return output
